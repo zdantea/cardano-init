@@ -21,6 +21,16 @@ Usage:
     verify_installers.py --check           coverage + docs drift check (CI)
     verify_installers.py --scope           write the run's scope to the job summary
 
+A recipe whose install fails with a recognised transient (network-shaped)
+error is retried before it is reported broken: a registry timeout or a
+rate-limited API says nothing about the recipe. Failures that look like a
+renamed package, a moved install script or a binary that never lands are
+not retried — those are exactly what this gate exists to catch. Retries are
+governed by `INSTALLER_CHECK_ATTEMPTS` (default 3) and
+`INSTALLER_CHECK_BACKOFF` (default 30 seconds, multiplied by the attempt
+number). The offline tests for the classifier and the retry loop live in
+`test_verify_installers.py` next to this script.
+
 Requires Python 3.11+ (uses stdlib `tomllib`).
 """
 
@@ -34,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -109,6 +120,83 @@ UNREADABLE_VERSIONS: dict[tuple[str, str], str] = {
 VERSION_TIMEOUT = 30
 
 
+def retry_settings() -> tuple[int, int]:
+    """Return (attempts, backoff seconds) for transient install failures."""
+
+    def env_int(name: str, default: int) -> int:
+        try:
+            return int(os.environ.get(name) or default)
+        except ValueError:
+            return default
+
+    return max(1, env_int("INSTALLER_CHECK_ATTEMPTS", 3)), max(
+        0, env_int("INSTALLER_CHECK_BACKOFF", 30)
+    )
+
+
+# curl exit codes that mean the network, not the recipe, failed: 6 couldn't
+# resolve host, 7 couldn't connect, 18 transfer closed early, 28 timeout,
+# 35 SSL connect error, 52 empty reply, 56 receive failure. (22 is an HTTP
+# error page — permanent when the status is 404, so it is not listed here.)
+CURL_TRANSIENT_CODES = frozenset({6, 7, 18, 28, 35, 52, 56})
+
+_TRANSIENT = [
+    r"API rate limit exceeded",
+    r"secondary rate limit",
+    r"rate limit",
+    r"curl: \((?:6|7|18|28|35|52|56)\)",
+    r"could not resolve host",
+    r"temporary failure in name resolution",
+    r"EAI_AGAIN",
+    r"connection (?:reset|refused|timed out|closed)",
+    r"ECONNRESET|ECONNREFUSED|ETIMEDOUT",
+    r"operation (?:timed out|too slow)",
+    r"timeout was reached",
+    r"transfer closed with .* bytes remaining",
+    r"empty reply from server",
+    r"(?:recv|send) failure",
+    r"network is unreachable",
+    r"SSL.*(?:handshake|connect error)",
+    r"TLS.*handshake",
+    r"handshake failure",
+    r"HTTP/\S+ (?:429|502|503|504)\b",
+    r"returned error: (?:429|502|503|504)\b",
+    r"too many requests|bad gateway|service unavailable|gateway timeout",
+    r"keyserver receive failed",
+]
+
+# Shapes of a genuinely broken recipe. These win over the transient list:
+# a 404 inside otherwise network-flavoured output still means the script
+# moved, and retrying would only mask it.
+_PERMANENT = [
+    r"unable to locate package",
+    r"no available formula",
+    r"unable to find a download",
+    r"HTTP/\S+ 404\b",
+    r"returned error: 404\b",
+    r"404 not found",
+]
+
+TRANSIENT_PATTERNS = [re.compile(p, re.IGNORECASE) for p in _TRANSIENT]
+PERMANENT_PATTERNS = [re.compile(p, re.IGNORECASE) for p in _PERMANENT]
+
+
+def classify_failure(returncode: int, output: str) -> str:
+    """Classify a failed install attempt: `transient`, `permanent` or `unknown`.
+
+    Only `transient` is retried. Permanent shapes are checked first so a
+    moved script (HTTP 404) or a vanished package fails fast even when the
+    surrounding output mentions the network.
+    """
+    if any(p.search(output) for p in PERMANENT_PATTERNS):
+        return "permanent"
+    if returncode in CURL_TRANSIENT_CODES:
+        return "transient"
+    if any(p.search(output) for p in TRANSIENT_PATTERNS):
+        return "transient"
+    return "unknown"
+
+
 @dataclass(frozen=True)
 class Unattended:
     """Environment overrides or PTY replies for interactive install scripts."""
@@ -165,6 +253,20 @@ class Result:
     method: Method
     status: str
     detail: str = ""
+    # Install attempts behind this outcome, and how the last failure was
+    # classified (`transient`, `permanent`, `unknown`; empty on success).
+    attempts: int = 1
+    classification: str = ""
+
+
+@dataclass
+class RunOutcome:
+    """One install command's settled outcome, memoised across recipes."""
+
+    returncode: int
+    transcript: str
+    attempts: int
+    classification: str
 
 
 def load_toml(path: Path) -> dict:
@@ -421,12 +523,19 @@ def missing_binaries(method: Method, path: str) -> str:
     return ", ".join(b for b in method.binaries if not shutil.which(b, path=path))
 
 
-def run_on_pty(command: str, env: dict[str, str], answers: tuple[tuple[str, str], ...]) -> int:
-    """Run `command` on a pseudo-terminal, replying to each prompt once."""
+def run_on_pty(
+    command: str, env: dict[str, str], answers: tuple[tuple[str, str], ...]
+) -> tuple[int, str]:
+    """Run `command` on a pseudo-terminal, replying to each prompt once.
+
+    Returns the exit code and the captured transcript; output is still
+    streamed to the log as it arrives.
+    """
     import pty
 
     pending = [(re.compile(pattern), reply) for pattern, reply in answers]
     seen = b""
+    transcript = b""
     pid, fd = pty.fork()
     if pid == 0:
         os.execvpe("sh", ["sh", "-c", command], env)
@@ -439,6 +548,7 @@ def run_on_pty(command: str, env: dict[str, str], answers: tuple[tuple[str, str]
             break
         sys.stdout.buffer.write(chunk)
         sys.stdout.flush()
+        transcript += chunk
         seen = (seen + chunk)[-8192:]
         text = seen.decode(errors="replace")
         for item in list(pending):
@@ -446,11 +556,16 @@ def run_on_pty(command: str, env: dict[str, str], answers: tuple[tuple[str, str]
                 os.write(fd, item[1].encode())
                 pending.remove(item)
     _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status)
+    return os.waitstatus_to_exitcode(status), transcript.decode(errors="replace")
 
 
-def run(method: Method, command: str) -> int:
-    """Execute `command`, applying the method's unattended settings."""
+def run(method: Method, command: str) -> tuple[int, str]:
+    """Execute `command`, applying the method's unattended settings.
+
+    Returns the exit code and the captured transcript. Output is streamed
+    to the log line by line while it is captured, so classification never
+    costs the live log.
+    """
     env = dict(os.environ)
     unattended = UNATTENDED.get(method.target)
     if unattended:
@@ -458,7 +573,22 @@ def run(method: Method, command: str) -> int:
         print(f"  (unattended: {unattended.note})", flush=True)
         if unattended.answers:
             return run_on_pty(command, env, unattended.answers)
-    return subprocess.run(command, shell=True, env=env).returncode
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    return proc.wait(), "".join(lines)
 
 
 def winget_lists(arg: str) -> bool:
@@ -509,13 +639,43 @@ def version_problem(method: Method, path: str) -> str:
     return f"installed version is {version or 'unreadable'}, expected {method.pin}"
 
 
-def verify_one(method: Method, ran: dict[str, int], preexisting: set[str]) -> Result:
+def run_until_settled(method: Method, command: str, path: str) -> RunOutcome:
+    """Run `command`, retrying failures that look like the network.
+
+    An attempt settles when the command succeeds with the binaries on
+    PATH, when its failure is not recognised as transient, or when the
+    attempts run out. Checking the binaries matters for pipelines like
+    `curl ... | sh`: curl can fail while `sh` still exits 0 on empty
+    input, and then only the transcript shows the network error.
+    """
+    max_attempts, backoff = retry_settings()
+    attempt = 0
+    while True:
+        attempt += 1
+        returncode, transcript = run(method, command)
+        missing = missing_binaries(method, path or lookup_path())
+        if returncode == 0 and not missing:
+            return RunOutcome(returncode, transcript, attempt, "")
+        classification = classify_failure(returncode, transcript)
+        if classification != "transient" or attempt >= max_attempts:
+            return RunOutcome(returncode, transcript, attempt, classification)
+        delay = backoff * attempt
+        print(
+            f"  transient failure on attempt {attempt}/{max_attempts}; retrying in {delay}s",
+            flush=True,
+        )
+        time.sleep(delay)
+
+
+def verify_one(method: Method, ran: dict[str, RunOutcome], preexisting: set[str]) -> Result:
     """Run one install command and check what it installed.
 
     Every binary must land on PATH, at the pinned version when the command
     installs one. `nix` and `brew` binaries must come from the package itself,
     and `winget` must list it. The exit code only warns, because some installers
-    fail after installing.
+    fail after installing. Recognised transient failures are retried first
+    (see `run_until_settled`); the result says whether a success came after
+    a retry and whether a failure kept hitting network errors.
     """
     command = method.command
     path = ""
@@ -525,28 +685,47 @@ def verify_one(method: Method, ran: dict[str, int], preexisting: set[str]) -> Re
         command = f"nix profile install --profile {profile} {method.target}"
         path = str(profile / "bin")
 
-    # Recipes can share a command (rust and rustup), so run it once.
-    if command not in ran:
-        ran[command] = run(method, command)
-    if ran[command] != 0:
-        print(f"  ! install command exited {ran[command]}", flush=True)
+    # Recipes can share a command (rust and rustup), so run it once; the
+    # memo carries the attempt count as well as the exit code.
+    outcome = ran.get(command)
+    if outcome is None:
+        outcome = run_until_settled(method, command, path)
+        ran[command] = outcome
+    if outcome.returncode != 0:
+        print(f"  ! install command exited {outcome.returncode}", flush=True)
 
     path = path or lookup_path()
     if missing := missing_binaries(method, path):
-        return Result(method, "failed", f"not found after install: {missing}")
+        detail = f"not found after install: {missing}"
+        if outcome.classification == "transient":
+            detail = f"still failing on network errors after {outcome.attempts} attempts ({detail})"
+        return Result(method, "failed", detail, outcome.attempts, outcome.classification)
     if method.installer == "brew":
         path = brew_bin_dir(method.target)
         if missing := missing_binaries(method, path):
-            return Result(method, "failed", f"the recipe doesn't provide: {missing}")
+            return Result(
+                method, "failed", f"the recipe doesn't provide: {missing}",
+                outcome.attempts, outcome.classification,
+            )
     if method.installer == "winget" and not winget_lists(method.target):
-        return Result(method, "failed", "`winget list` doesn't show the package")
+        return Result(
+            method, "failed", "`winget list` doesn't show the package",
+            outcome.attempts, outcome.classification,
+        )
     if problem := version_problem(method, path):
-        return Result(method, "failed", problem)
+        return Result(method, "failed", problem, outcome.attempts, outcome.classification)
 
     already = ", ".join(sorted(preexisting & set(method.binaries)))
     if already and method.installer not in ("nix", "brew", "winget"):
-        return Result(method, "unproven", f"already on PATH before install: {already}")
-    return Result(method, "installed", UNREADABLE_VERSIONS.get((method.dep_id, method.installer), ""))
+        return Result(
+            method, "unproven", f"already on PATH before install: {already}",
+            outcome.attempts, outcome.classification,
+        )
+    detail = UNREADABLE_VERSIONS.get((method.dep_id, method.installer), "")
+    if outcome.attempts > 1:
+        retried = f"installed after retry ({outcome.attempts} attempts)"
+        detail = f"{retried}; {detail}" if detail else retried
+    return Result(method, "installed", detail, outcome.attempts, outcome.classification)
 
 
 def verify(installer: str, methods: list[Method]) -> int:
@@ -560,7 +739,7 @@ def verify(installer: str, methods: list[Method]) -> int:
     icon = {"installed": "✅ installed", "unproven": "⚠️ not proven", "failed": "❌ failed"}
     results: list[Result] = []
     skipped: list[tuple[str, str]] = []
-    ran: dict[str, int] = {}
+    ran: dict[str, RunOutcome] = {}
     path = lookup_path()
     preexisting = {b for m in methods for b in m.binaries if shutil.which(b, path=path)}
     for m in methods:
